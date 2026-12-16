@@ -5,7 +5,7 @@ const env = require('../config/env');
 const { verifyToken } = require('../utils/token');
 const { findChatFor, otherParticipant } = require('../utils/chatAccess');
 const { setIO, userRoom, emitToUser, isOnline } = require('./realtime');
-const { createMessage, advanceStatus } = require('../services/messageService');
+const { createMessage, advanceStatus, setMessageReaction } = require('../services/messageService');
 
 const MAX_LENGTH = 4000;
 
@@ -20,9 +20,11 @@ const partnerIdsOf = async (userId) => {
  *   message_delivered { chatId, messageIds }  my app has these messages
  *   messages_read { chatId, messageIds }      I'm looking at these messages
  *   typing { chatId } / stopTyping { chatId }
+ *   toggleReaction { messageId, emoji }      add, replace or remove my reaction on a message
  * Socket events (server -> client)
  *   messageSent, newMessageReceived           a message (to the sender's apps / the receiver's apps)
  *   messages_status { chatId, messageIds, status }   ticks changed (to the sender's apps)
+ *   messageReactionUpdated { chatId, messageId, reactions }   reactions changed on a message
  *   typing / stopTyping { chatId, senderId }
  *   isOnline { userId, online }, onlineUsers [ids]
  */
@@ -88,6 +90,19 @@ const setupSocket = (httpServer) => {
 		};
 		socket.on('typing', typingHandler('typing'));
 		socket.on('stopTyping', typingHandler('stopTyping'));
+
+		socket.on('toggleReaction', async (payload = {}, ack) => {
+			const reply = typeof ack === 'function' ? ack : () => {};
+			try {
+				const emoji = typeof payload.emoji === 'string' ? payload.emoji.trim() : '';
+				if (!emoji) return reply({ ok: false, error: 'Reaction emoji is required' });
+				const result = await setMessageReaction({ messageId: payload.messageId, userId: me, emoji });
+				reply({ ok: true, ...result });
+			} catch (err) {
+				if (!err.status) console.error('[socket] toggleReaction failed:', err.message);
+				reply({ ok: false, error: err.status ? err.message : 'Could not update reaction' });
+			}
+		});
 
 		socket.on('disconnect', async () => {
 			if (isOnline(me)) return; // another app of this person is still open

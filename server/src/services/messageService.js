@@ -1,11 +1,15 @@
 const mongoose = require('mongoose');
 const Chat = require('../models/chat.model');
 const Message = require('../models/message.model');
+const HttpError = require('../utils/httpError');
 const { toMessageDto } = require('../utils/messageDto');
 const { emitToUser, isOnline } = require('../socket/realtime');
-const { otherParticipant } = require('../utils/chatAccess');
+const { findChatFor, isId, otherParticipant } = require('../utils/chatAccess');
 
 const STATUS_RANK = { sent: 0, delivered: 1, read: 2 };
+const EMOJI_RE = /^[\p{Extended_Pictographic}\u2600-\u27BF](?:\uFE0F|[\u{1F3FB}-\u{1F3FF}]|\u200D[\p{Extended_Pictographic}\u2600-\u27BF])*$/u;
+
+const isValidReactionEmoji = (emoji) => typeof emoji === 'string' && emoji.length > 0 && emoji.length <= 16 && EMOJI_RE.test(emoji);
 
 /**
  * Saves a message and delivers it live.
@@ -57,4 +61,70 @@ const advanceStatus = async ({ chatId, receiverId, messageIds, status }) => {
 	return rows.map((r) => String(r._id));
 };
 
-module.exports = { createMessage, advanceStatus, isOnline };
+/**
+ * Adds, switches, or removes a user's reaction on a message and broadcasts `messageReactionUpdated`
+ * to both participants so every open tab/device stays in sync.
+ */
+const setMessageReaction = async ({ messageId, userId, emoji, removeOnly = false }) => {
+	if (!isId(messageId)) throw new HttpError(400, 'Invalid message id');
+	const existing = await Message.findById(messageId, { _id: 1, chat: 1 }).lean();
+	if (!existing) throw new HttpError(404, 'Message not found');
+	const chat = await findChatFor(existing.chat, userId);
+	if (!chat) throw new HttpError(404, 'Message not found');
+
+	const normalized = typeof emoji === 'string' ? emoji.trim() : '';
+	const shouldRemove = removeOnly || emoji === null || normalized === '';
+	if (!shouldRemove && !isValidReactionEmoji(normalized)) {
+		throw new HttpError(400, 'Invalid reaction emoji');
+	}
+
+	const userObjId = new mongoose.Types.ObjectId(String(userId));
+	const updated = shouldRemove
+		? await Message.findOneAndUpdate({ _id: existing._id }, { $pull: { reactions: { user: userObjId } } }, { new: true }).lean()
+		: await Message.findOneAndUpdate(
+				{ _id: existing._id },
+				[
+					{
+						$set: {
+							reactions: {
+								$let: {
+									vars: {
+										others: {
+											$filter: {
+												input: { $ifNull: ['$reactions', []] },
+												as: 'r',
+												cond: { $ne: ['$$r.user', userObjId] },
+											},
+										},
+										hadSame: {
+											$anyElementTrue: {
+												$map: {
+													input: { $ifNull: ['$reactions', []] },
+													as: 'r',
+													in: {
+														$and: [{ $eq: ['$$r.user', userObjId] }, { $eq: ['$$r.emoji', normalized] }],
+													},
+												},
+											},
+										},
+									},
+									in: {
+										$cond: ['$$hadSame', '$$others', { $concatArrays: ['$$others', [{ user: userObjId, emoji: normalized }]] }],
+									},
+								},
+							},
+						},
+					},
+				],
+				{ new: true }
+			).lean();
+
+	const reactions = toMessageDto(updated).reactions;
+	const payload = { chatId: String(chat._id), messageId: String(existing._id), reactions };
+	const partnerId = otherParticipant(chat, userId);
+	emitToUser(userId, 'messageReactionUpdated', payload);
+	if (partnerId) emitToUser(partnerId, 'messageReactionUpdated', payload);
+	return payload;
+};
+
+module.exports = { createMessage, advanceStatus, setMessageReaction, isValidReactionEmoji, isOnline };
