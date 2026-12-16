@@ -1,12 +1,20 @@
 require('dotenv').config();
 
+const isProd = process.env.NODE_ENV === 'production';
+
 const env = {
 	port: Number(process.env.PORT) || 5050,
 	mongoUri: process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/vedaz-chat',
 	jwtSecret: process.env.JWT_SECRET || '',
 	jwtExpiresIn: process.env.JWT_EXPIRES_IN || '7d',
-	clientOrigins: (process.env.CLIENT_ORIGIN || 'http://localhost:5173').split(',').map((s) => s.trim()),
-	isProd: process.env.NODE_ENV === 'production',
+	clientOrigins: process.env.CLIENT_ORIGIN
+		? process.env.CLIENT_ORIGIN.split(',').map((s) => s.trim()).filter(Boolean)
+		: isProd
+			? process.env.RENDER_EXTERNAL_URL
+				? [process.env.RENDER_EXTERNAL_URL]
+				: true
+			: ['http://localhost:5173'],
+	isProd,
 };
 
 if (!env.jwtSecret) {
